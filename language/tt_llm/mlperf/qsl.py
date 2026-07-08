@@ -35,10 +35,14 @@ class QuerySampleLibrary:
         tokenizer=None,
         max_samples: Optional[int] = None,
         performance_sample_count: Optional[int] = None,
+        repeat_to_max_samples: bool = False,
     ) -> "QuerySampleLibrary":
         prompts = load_prompts(path)
         if max_samples is not None:
-            prompts = prompts[:max_samples]
+            if repeat_to_max_samples and prompts:
+                prompts = [prompts[index % len(prompts)] for index in range(max_samples)]
+            else:
+                prompts = prompts[:max_samples]
         return cls(prompts, tokenizer=tokenizer, performance_sample_count=performance_sample_count)
 
     def construct(self):
@@ -74,7 +78,7 @@ class QuerySampleLibrary:
 
 
 def load_prompts(path: str) -> List[str]:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if isinstance(data, list):
         prompts = []
         for item in data:
@@ -88,4 +92,3 @@ def load_prompts(path: str) -> List[str]:
     if isinstance(data, dict) and "prompts" in data:
         return [str(item["prompt"] if isinstance(item, dict) else item) for item in data["prompts"]]
     raise ValueError(f"Unsupported prompt file format: {path}")
-

@@ -10,6 +10,7 @@ from typing import Any, Dict, Iterable, List
 import mlperf_loadgen as lg
 
 from backends import MockBackend, TTTransformersBackend
+from export_run_json import export_run_json
 from mlperf import OfflineSUT, QuerySampleLibrary
 from system_info import write_system_info
 
@@ -53,6 +54,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--target-qps", type=float, default=None)
     p.add_argument("--enable-log-trace", action="store_true")
     p.add_argument("--collect-tt-smi", action="store_true", help="Collect tt-smi in system_info.json")
+    p.add_argument("--export-json-dir", type=str, default=None, help="Write timestamped run JSON to this directory")
     p.add_argument("--loadgen-warmup-samples", type=int, default=None, help="Run this many non-counted samples before LoadGen")
     return p
 
@@ -215,6 +217,7 @@ def summarize_tt_metrics(results: Iterable, output_dir: Path) -> None:
         summary["e2e_latency_ms_p50"],
         summary["e2e_latency_ms_p90"],
     )
+
 def default_prompts() -> list[str]:
     return [
         "What is machine learning?",
@@ -282,6 +285,8 @@ def main() -> None:
         qsl = QuerySampleLibrary.from_file(
             prompts_file,
             max_samples=config.get("max-samples"),
+            performance_sample_count=config.get("performance-sample-count"),
+            repeat_to_max_samples=bool(config.get("repeat-prompts-to-max-samples", False)),
         )
     else:
         prompts = default_prompts()
@@ -322,6 +327,10 @@ def main() -> None:
         LOGGER.info("Starting LoadGen run in %s", output_dir)
         lg.StartTestWithLogSettings(sut_handle, qsl_handle, build_settings(config), log_settings)
         summarize_tt_metrics(sut.results.values(), output_dir)
+        export_json_dir = config.get("export-json-dir", "data/llm")
+        if export_json_dir:
+            archive_path = export_run_json(output_dir, export_json_dir)
+            LOGGER.info("Exported run JSON to %s", archive_path)
     finally:
         sut.stop()
         qsl.destroy()
