@@ -1,0 +1,11 @@
+{
+  "backend": "mock",
+  "model-name": "tt-llm",
+  "scenario": "Offline",
+  "mode": "performance",
+  "max-new-tokens": 16,
+  "min-query-count": 3,
+  "min-duration-ms": 1000,
+  "output-dir": "language/tt_llm/results/mock/offline/performance/run_001"
+}
+

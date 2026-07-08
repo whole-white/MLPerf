@@ -1,0 +1,12 @@
+[
+  {
+    "prompt": "What is machine learning?"
+  },
+  {
+    "prompt": "Summarize MLPerf Inference in one sentence."
+  },
+  {
+    "prompt": "Explain the difference between throughput and latency."
+  }
+]
+
