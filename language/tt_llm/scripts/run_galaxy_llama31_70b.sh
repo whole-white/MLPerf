@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export HF_MODEL="${HF_MODEL:-meta-llama/Llama-3.1-70B}"
-export MESH_DEVICE="${MESH_DEVICE:-TG}"
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
-python language/tt_llm/run_mlperf_tt.py \
-  --config language/tt_llm/configs/galaxy_llama31_70b.json \
-  --prompts-file language/tt_llm/sample_prompts.json
+echo "run_galaxy_llama31_70b.sh is kept for compatibility; running Llama-3.3-70B instead."
+exec ./run_galaxy_llama33_70b.sh "$@"

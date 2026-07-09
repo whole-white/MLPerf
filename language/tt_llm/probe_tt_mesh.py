@@ -43,6 +43,7 @@ def main() -> None:
     parser.add_argument("--fabric-config", type=str, default="FABRIC_1D_RING")
     parser.add_argument("--trace-region-size", type=int, default=None)
     parser.add_argument("--num-command-queues", type=int, default=1)
+    parser.add_argument("--data-parallel", type=int, default=1)
     args = parser.parse_args()
 
     visible_devices = args.tt_visible_devices or args.physical_device_ids
@@ -53,6 +54,15 @@ def main() -> None:
         sys.path.insert(0, str(Path(args.cl_lattice_path).expanduser()))
 
     import ttnn  # type: ignore
+
+    create_submeshes = None
+    if args.data_parallel > 1:
+        try:
+            from models.tt_transformers.tt.generator import create_submeshes as _create_submeshes  # type: ignore
+
+            create_submeshes = _create_submeshes
+        except Exception as exc:
+            print(f"could not import create_submeshes: {exc}", flush=True)
 
     mesh_shape = parse_mesh_shape(args.mesh_shape)
     physical_device_ids = parse_ids(args.physical_device_ids)
@@ -82,12 +92,34 @@ def main() -> None:
     mesh_device = None
     try:
         mesh_device = ttnn.open_mesh_device(**open_kwargs)
-        print(f"open ok num_devices={mesh_device.get_num_devices()}", flush=True)
+        print(
+            f"open ok num_devices={mesh_device.get_num_devices()} "
+            f"shape={list(mesh_device.shape)} raw_shape={mesh_device.shape}",
+            flush=True,
+        )
+        if create_submeshes is not None:
+            submeshes = create_submeshes(mesh_device, args.data_parallel)
+            print(f"created {len(submeshes)} submeshes for data_parallel={args.data_parallel}", flush=True)
+            for index, submesh in enumerate(submeshes):
+                view = submesh.get_view()
+                local_flags = []
+                for row in range(submesh.shape[0]):
+                    for col in range(submesh.shape[1]):
+                        coord = ttnn.MeshCoordinate(row, col)
+                        local_flags.append(f"{row},{col}:{view.is_local(coord)}")
+                print(
+                    f"submesh[{index}] num_devices={submesh.get_num_devices()} "
+                    f"shape={list(submesh.shape)} raw_shape={submesh.shape} local={';'.join(local_flags)}",
+                    flush=True,
+                )
     finally:
         if mesh_device is not None:
             ttnn.close_mesh_device(mesh_device)
-        if fabric_value is not None:
-            ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+            if fabric_value is not None:
+                try:
+                    ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+                except Exception as exc:
+                    print(f"warning: could not disable fabric cleanly: {exc}", flush=True)
 
 
 if __name__ == "__main__":

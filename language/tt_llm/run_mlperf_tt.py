@@ -38,6 +38,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model-name", type=str, default=None)
     p.add_argument("--model-path", type=str, default=None)
     p.add_argument("--model-root", type=str, default=None)
+    p.add_argument("--runtime-model-name", type=str, default=None)
     p.add_argument("--cl-lattice-path", type=str, default=None)
     p.add_argument("--mesh-device", type=str, default=None)
     p.add_argument("--mesh-shape", type=str, default=None, help="Comma form, e.g. 1,2")
@@ -56,6 +57,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--collect-tt-smi", action="store_true", help="Collect tt-smi in system_info.json")
     p.add_argument("--export-json-dir", type=str, default=None, help="Write timestamped run JSON to this directory")
     p.add_argument("--loadgen-warmup-samples", type=int, default=None, help="Run this many non-counted samples before LoadGen")
+    p.add_argument("--debug-mesh-mappers", action="store_true", help="Log TT 2D mesh mapper construction for debugging")
+    p.add_argument("--row-submesh-mapper-workaround", action="store_true", help="Use 1D mapper when a 1-row submesh only shards one tensor dimension")
     return p
 
 
@@ -96,6 +99,7 @@ def build_backend(config: Dict[str, Any]):
             cl_lattice_path=config.get("cl-lattice-path"),
             model_path=config.get("model-path", "Qwen/Qwen2.5-7B"),
             model_root=config.get("model-root"),
+            runtime_model_name=config.get("runtime-model-name"),
             mesh_device=config.get("mesh-device", "N300"),
             mesh_shape=parse_mesh_shape(config.get("mesh-shape")),
             max_seq_len=int(config.get("max-seq-len", 1024)),
@@ -120,6 +124,8 @@ def build_backend(config: Dict[str, Any]):
             tt_visible_devices=config.get("tt-visible-devices"),
             num_command_queues=int(config.get("num-command-queues", 1)),
             hf_offline=bool(config.get("hf-offline", True)),
+            debug_mesh_mappers=bool(config.get("debug-mesh-mappers", False)),
+            row_submesh_mapper_workaround=bool(config.get("row-submesh-mapper-workaround", False)),
         )
     raise ValueError(f"Unsupported backend: {backend_name}")
 

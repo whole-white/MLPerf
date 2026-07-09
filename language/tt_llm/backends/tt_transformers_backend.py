@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
 import tempfile
+import traceback
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -38,6 +40,7 @@ class TTTransformersBackend:
         cl_lattice_path: Optional[str] = None,
         model_path: str = "Qwen/Qwen2.5-7B",
         model_root: Optional[str] = None,
+        runtime_model_name: Optional[str] = None,
         mesh_device: str = "N300",
         mesh_shape: Optional[List[int]] = None,
         max_seq_len: int = 1024,
@@ -63,10 +66,13 @@ class TTTransformersBackend:
         use_physical_device_ids: bool = False,
         num_command_queues: int = 1,
         hf_offline: bool = True,
+        debug_mesh_mappers: bool = False,
+        row_submesh_mapper_workaround: bool = False,
     ):
         self.cl_lattice_path = Path(cl_lattice_path).expanduser() if cl_lattice_path else None
         self.model_path = model_path
         self.model_root = Path(model_root).expanduser() if model_root else None
+        self.runtime_model_name = runtime_model_name
         self.resolved_model_path = self._resolve_model_path()
         self.runtime_model_path = self._prepare_runtime_model_path()
         self.mesh_device_name = mesh_device
@@ -99,6 +105,8 @@ class TTTransformersBackend:
         self.use_physical_device_ids = bool(use_physical_device_ids)
         self.num_command_queues = num_command_queues
         self.hf_offline = bool(hf_offline)
+        self.debug_mesh_mappers = bool(debug_mesh_mappers)
+        self.row_submesh_mapper_workaround = bool(row_submesh_mapper_workaround)
 
         self._loaded = False
         self._generated_once = False
@@ -153,6 +161,8 @@ class TTTransformersBackend:
 
         self.torch = torch
         self.ttnn = ttnn
+        if self.debug_mesh_mappers or self.row_submesh_mapper_workaround:
+            self._install_mesh_mapper_patch(ttnn)
         self.preprocess_inputs_prefill = preprocess_inputs_prefill
         self.sample_host = sample_host
 
@@ -211,6 +221,14 @@ class TTTransformersBackend:
         )
 
         self.batch_size = self.batch_size_per_dp * self.local_data_parallel
+        for index, model_args in enumerate(self.model_args):
+            LOGGER.info(
+                "Prepared TT model args[%d] device_name=%s cluster_shape=%s num_devices=%s",
+                index,
+                getattr(model_args, "device_name", None),
+                getattr(model_args, "cluster_shape", None),
+                getattr(model_args, "num_devices", None),
+            )
         LOGGER.info("Prepared TT model local_data_parallel=%s effective_batch_size=%d", self.local_data_parallel, self.batch_size)
         self.generator = Generator(
             self.model,
@@ -223,6 +241,83 @@ class TTTransformersBackend:
         LOGGER.info("TT backend ready")
 
 
+    def _install_mesh_mapper_patch(self, ttnn) -> None:
+        if getattr(ttnn, "_tt_llm_mesh_mapper_patch_installed", False):
+            return
+
+        original_shard_tensor_2d_mesh = ttnn.ShardTensor2dMesh
+
+        def patched_shard_tensor_2d_mesh(*args, **kwargs):
+            mesh_device = kwargs.get("mesh_device") or (args[0] if args else None)
+            dims = kwargs.get("dims", args[1] if len(args) > 1 else None)
+            mesh_shape = kwargs.get("mesh_shape")
+            device_shape = None
+            num_devices = None
+            if mesh_device is not None:
+                try:
+                    device_shape = list(mesh_device.shape)
+                except Exception:
+                    device_shape = getattr(mesh_device, "shape", None)
+                try:
+                    num_devices = mesh_device.get_num_devices()
+                except Exception:
+                    num_devices = None
+
+            caller = traceback.extract_stack(limit=8)[-2]
+            mesh_shape_list = None
+            if mesh_shape is not None:
+                try:
+                    mesh_shape_list = list(mesh_shape)
+                except TypeError:
+                    mesh_shape_list = mesh_shape
+
+            if self.debug_mesh_mappers:
+                LOGGER.warning(
+                    "TT ShardTensor2dMesh mapper dims=%s mesh_shape=%s device_shape=%s num_devices=%s caller=%s:%d:%s",
+                    dims,
+                    mesh_shape,
+                    device_shape,
+                    num_devices,
+                    caller.filename,
+                    caller.lineno,
+                    caller.name,
+                )
+
+            if (
+                self.row_submesh_mapper_workaround
+                and isinstance(device_shape, list)
+                and isinstance(mesh_shape_list, list)
+                and len(device_shape) == 2
+                and len(mesh_shape_list) == 2
+                and device_shape[0] == 1
+                and mesh_shape_list[0] == 1
+                and isinstance(dims, tuple)
+                and len(dims) == 2
+                and (dims[0] is None) != (dims[1] is None)
+            ):
+                shard_dim = dims[1] if dims[0] is None else dims[0]
+                LOGGER.warning(
+                    "Using row-submesh mapper workaround: ShardTensor2dMesh dims=%s mesh_shape=%s "
+                    "device_shape=%s -> ShardTensorToMesh dim=%s caller=%s:%d:%s",
+                    dims,
+                    mesh_shape,
+                    device_shape,
+                    shard_dim,
+                    caller.filename,
+                    caller.lineno,
+                    caller.name,
+                )
+                return ttnn.ShardTensorToMesh(mesh_device, dim=shard_dim)
+
+            return original_shard_tensor_2d_mesh(*args, **kwargs)
+
+        ttnn.ShardTensor2dMesh = patched_shard_tensor_2d_mesh
+        ttnn._tt_llm_mesh_mapper_patch_installed = True
+        LOGGER.warning(
+            "Installed TT ShardTensor2dMesh patch debug=%s row_submesh_workaround=%s",
+            self.debug_mesh_mappers,
+            self.row_submesh_mapper_workaround,
+        )
     def _candidate_model_paths(self) -> List[Path]:
         model_path = Path(self.model_path).expanduser()
         candidates: List[Path] = []
@@ -302,21 +397,27 @@ class TTTransformersBackend:
         target = Path(self.resolved_model_path).expanduser()
         if not target.exists():
             return self.resolved_model_path
-        canonical_name = self._canonical_model_name(target)
-        if canonical_name == target.name:
+
+        runtime_name = self.runtime_model_name or self._canonical_model_name(target)
+        if self.runtime_model_name:
+            overlay = self._prepare_runtime_model_overlay(target, runtime_name)
+            if overlay is not None:
+                return str(overlay)
+
+        if runtime_name == target.name:
             return str(target)
 
         link_root = Path(os.environ.get("TT_LLM_MODEL_LINK_DIR", Path(tempfile.gettempdir()) / "tt_llm_model_links"))
         try:
             link_root.mkdir(parents=True, exist_ok=True)
-            link_path = link_root / canonical_name
+            link_path = link_root / runtime_name
             if link_path.exists() or link_path.is_symlink():
                 try:
                     if link_path.resolve() == target.resolve():
                         return str(link_path)
                 except OSError:
                     pass
-                link_path = link_root / f"{canonical_name}-{abs(hash(str(target.resolve())))}"
+                link_path = link_root / f"{runtime_name}-{abs(hash(str(target.resolve())))}"
             link_path.symlink_to(target, target_is_directory=True)
             LOGGER.info("Using canonical model symlink: %s -> %s", link_path, target)
             return str(link_path)
@@ -324,6 +425,27 @@ class TTTransformersBackend:
             LOGGER.warning("Could not create canonical model symlink for %s: %s", target, exc)
             return str(target)
 
+    def _prepare_runtime_model_overlay(self, target: Path, runtime_name: str) -> Optional[Path]:
+        link_root = Path(os.environ.get("TT_LLM_MODEL_LINK_DIR", Path(tempfile.gettempdir()) / "tt_llm_model_links"))
+        overlay = link_root / f"{runtime_name}-{abs(hash(str(target.resolve())))}"
+        try:
+            link_root.mkdir(parents=True, exist_ok=True)
+            overlay.mkdir(parents=True, exist_ok=True)
+            for child in target.iterdir():
+                dest = overlay / child.name
+                if child.name == "config.json":
+                    config = json.loads(child.read_text(encoding="utf-8"))
+                    config["_name_or_path"] = runtime_name
+                    dest.write_text(json.dumps(config, indent=2, ensure_ascii=True), encoding="utf-8")
+                    continue
+                if dest.exists() or dest.is_symlink():
+                    continue
+                dest.symlink_to(child, target_is_directory=child.is_dir())
+            LOGGER.info("Using runtime model overlay: %s -> %s as %s", overlay, target, runtime_name)
+            return overlay
+        except OSError as exc:
+            LOGGER.warning("Could not create runtime model overlay for %s: %s", target, exc)
+            return None
     def _resolve_fabric_config(self, ttnn):
         if not self.fabric_config:
             return None

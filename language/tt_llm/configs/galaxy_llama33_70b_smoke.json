@@ -8,7 +8,7 @@
     "scenario":  "Offline",
     "mode":  "performance",
     "batch-size":  1,
-    "data-parallel":  1,
+    "data-parallel":  4,
     "max-seq-len":  1024,
     "max-new-tokens":  16,
     "max-samples":  1,
@@ -25,6 +25,9 @@
     "trace-region-size":  90000000,
     "fabric-config":  "FABRIC_1D_RING",
     "hf-offline":  true,
-    "output-dir":  "language/tt_llm/results/galaxy/llama33_70b_tg_dp1/offline/smoke/run_001",
-    "cl-lattice-path":  "/home/chongjin.zeng/tt-metal"
+    "output-dir":  "language/tt_llm/results/galaxy/llama33_70b_dp4/offline/smoke/run_001",
+    "cl-lattice-path":  "/home/chongjin.zeng/tt-metal",
+    "runtime-model-name":  "Llama-3.1-70B-Instruct",
+    "debug-mesh-mappers":  true,
+    "row-submesh-mapper-workaround":  true
 }
