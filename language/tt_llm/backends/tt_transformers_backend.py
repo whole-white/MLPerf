@@ -68,6 +68,7 @@ class TTTransformersBackend:
         hf_offline: bool = True,
         debug_mesh_mappers: bool = False,
         row_submesh_mapper_workaround: bool = False,
+        rmsnorm_l1_workaround: bool = False,
     ):
         self.cl_lattice_path = Path(cl_lattice_path).expanduser() if cl_lattice_path else None
         self.model_path = model_path
@@ -107,7 +108,7 @@ class TTTransformersBackend:
         self.hf_offline = bool(hf_offline)
         self.debug_mesh_mappers = bool(debug_mesh_mappers)
         self.row_submesh_mapper_workaround = bool(row_submesh_mapper_workaround)
-
+        self.rmsnorm_l1_workaround = bool(rmsnorm_l1_workaround)
         self._loaded = False
         self._generated_once = False
         self._fabric_enabled = False
@@ -125,7 +126,7 @@ class TTTransformersBackend:
         os.environ["HF_MODEL"] = self.runtime_model_path
         os.environ["MESH_DEVICE"] = self.mesh_device_name
         visible_devices = self.tt_visible_devices
-        if visible_devices is None and self.physical_device_ids is not None:
+        if visible_devices is None and self.physical_device_ids is not None and not self.use_physical_device_ids:
             visible_devices = ",".join(str(device_id) for device_id in self.physical_device_ids)
         if visible_devices:
             os.environ["TT_VISIBLE_DEVICES"] = str(visible_devices)
@@ -150,6 +151,7 @@ class TTTransformersBackend:
             )
             from models.tt_transformers.tt.generator import Generator  # type: ignore
             from models.tt_transformers.tt.model_config import DecodersPrecision  # type: ignore
+            from models.common.rmsnorm import RMSNorm  # type: ignore
         except ModuleNotFoundError as exc:
             searched = ", ".join(str(path) for path in self._candidate_cl_lattice_paths())
             raise ModuleNotFoundError(
@@ -163,6 +165,8 @@ class TTTransformersBackend:
         self.ttnn = ttnn
         if self.debug_mesh_mappers or self.row_submesh_mapper_workaround:
             self._install_mesh_mapper_patch(ttnn)
+        if self.rmsnorm_l1_workaround:
+            self._install_rmsnorm_l1_patch(ttnn, RMSNorm)
         self.preprocess_inputs_prefill = preprocess_inputs_prefill
         self.sample_host = sample_host
 
@@ -246,6 +250,7 @@ class TTTransformersBackend:
             return
 
         original_shard_tensor_2d_mesh = ttnn.ShardTensor2dMesh
+        original_as_tensor = ttnn.as_tensor
 
         def patched_shard_tensor_2d_mesh(*args, **kwargs):
             mesh_device = kwargs.get("mesh_device") or (args[0] if args else None)
@@ -295,29 +300,141 @@ class TTTransformersBackend:
                 and len(dims) == 2
                 and (dims[0] is None) != (dims[1] is None)
             ):
-                shard_dim = dims[1] if dims[0] is None else dims[0]
-                LOGGER.warning(
-                    "Using row-submesh mapper workaround: ShardTensor2dMesh dims=%s mesh_shape=%s "
-                    "device_shape=%s -> ShardTensorToMesh dim=%s caller=%s:%d:%s",
-                    dims,
-                    mesh_shape,
-                    device_shape,
-                    shard_dim,
-                    caller.filename,
-                    caller.lineno,
-                    caller.name,
-                )
-                return ttnn.ShardTensorToMesh(mesh_device, dim=shard_dim)
-
+                if dims[0] is None and isinstance(dims[1], int):
+                    shard_dim = dims[1]
+                    LOGGER.warning(
+                        "Using row-submesh 1D mapper workaround: ShardTensor2dMesh dims=%s mesh_shape=%s "
+                        "device_shape=%s -> MeshMapperConfig PlacementShard(%s) caller=%s:%d:%s",
+                        dims,
+                        mesh_shape,
+                        device_shape,
+                        shard_dim,
+                        caller.filename,
+                        caller.lineno,
+                        caller.name,
+                    )
+                    return ttnn.create_mesh_mapper(
+                        mesh_device,
+                        ttnn.MeshMapperConfig(
+                            placements=[ttnn.PlacementShard(shard_dim)],
+                            mesh_shape_override=ttnn.MeshShape([num_devices]),
+                        ),
+                    )
             return original_shard_tensor_2d_mesh(*args, **kwargs)
 
+
+        def patched_as_tensor(*args, **kwargs):
+            if self.row_submesh_mapper_workaround:
+                cache_file_name = kwargs.get("cache_file_name")
+                if cache_file_name is not None:
+                    caller = None
+                    disable_reason = None
+                    for frame in reversed(traceback.extract_stack(limit=16)):
+                        if frame.filename.endswith("embedding.py"):
+                            caller = frame
+                            disable_reason = "embedding"
+                            break
+                        if frame.filename.endswith("rmsnorm.py") and "distributed" in str(cache_file_name):
+                            caller = frame
+                            disable_reason = "rmsnorm distributed"
+                            break
+                    if caller is not None:
+                        patched_kwargs = dict(kwargs)
+                        patched_kwargs.pop("cache_file_name")
+                        LOGGER.warning(
+                            "Disabling %s tensor cache for row-submesh workaround cache_file_name=%s caller=%s:%d:%s",
+                            disable_reason,
+                            cache_file_name,
+                            caller.filename,
+                            caller.lineno,
+                            caller.name,
+                        )
+                        return original_as_tensor(*args, **patched_kwargs)
+            return original_as_tensor(*args, **kwargs)
+
         ttnn.ShardTensor2dMesh = patched_shard_tensor_2d_mesh
+        ttnn.as_tensor = patched_as_tensor
         ttnn._tt_llm_mesh_mapper_patch_installed = True
         LOGGER.warning(
             "Installed TT ShardTensor2dMesh patch debug=%s row_submesh_workaround=%s",
             self.debug_mesh_mappers,
             self.row_submesh_mapper_workaround,
         )
+
+    def _install_rmsnorm_l1_patch(self, ttnn, rmsnorm_cls) -> None:
+        if getattr(rmsnorm_cls, "_tt_llm_rmsnorm_l1_patch_installed", False):
+            return
+
+        original_init = rmsnorm_cls.__init__
+        original_distributed_rmsnorm = rmsnorm_cls._distributed_rmsnorm
+
+        def patched_init(instance, *args, **kwargs):
+            device = kwargs.get("device") or (args[0] if len(args) > 0 else None)
+            dim = kwargs.get("dim") or (args[1] if len(args) > 1 else None)
+            device_shape = None
+            num_devices = None
+            if device is not None:
+                try:
+                    device_shape = list(device.shape)
+                except Exception:
+                    device_shape = None
+                try:
+                    num_devices = device.get_num_devices()
+                except Exception:
+                    num_devices = None
+
+            if (
+                device_shape == [1, 8]
+                and num_devices == 8
+                and isinstance(dim, int)
+                and dim >= 8192
+                and kwargs.get("fp32_dest_acc_en", True)
+            ):
+                patched_kwargs = dict(kwargs)
+                patched_kwargs["fp32_dest_acc_en"] = False
+                LOGGER.warning(
+                    "Using RMSNorm L1 workaround: fp32_dest_acc_en=False packer_l1_acc=False "
+                    "for 1x8 row submesh shape=%s dim=%s",
+                    device_shape,
+                    dim,
+                )
+                result = original_init(instance, *args, **patched_kwargs)
+                instance.compute_kernel_config_hifi2 = ttnn.WormholeComputeKernelConfig(
+                    math_fidelity=ttnn.MathFidelity.HiFi2,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=False,
+                    packer_l1_acc=False,
+                )
+                return result
+            return original_init(instance, *args, **kwargs)
+
+        def patched_distributed_rmsnorm(instance, inp, *args, **kwargs):
+            if not getattr(instance, "_tt_llm_logged_distributed_rmsnorm_input", False):
+                try:
+                    input_shape = list(inp.shape)
+                except Exception:
+                    input_shape = getattr(inp, "shape", None)
+                try:
+                    input_layout = inp.layout()
+                except Exception:
+                    input_layout = None
+                try:
+                    input_memcfg = inp.memory_config()
+                except Exception:
+                    input_memcfg = None
+                LOGGER.warning(
+                    "RMSNorm distributed input shape=%s layout=%s memory_config=%s",
+                    input_shape,
+                    input_layout,
+                    input_memcfg,
+                )
+                instance._tt_llm_logged_distributed_rmsnorm_input = True
+            return original_distributed_rmsnorm(instance, inp, *args, **kwargs)
+        rmsnorm_cls.__init__ = patched_init
+        rmsnorm_cls._distributed_rmsnorm = patched_distributed_rmsnorm
+        rmsnorm_cls._tt_llm_rmsnorm_l1_patch_installed = True
+        LOGGER.warning("Installed TT RMSNorm L1 workaround patch")
+
     def _candidate_model_paths(self) -> List[Path]:
         model_path = Path(self.model_path).expanduser()
         candidates: List[Path] = []

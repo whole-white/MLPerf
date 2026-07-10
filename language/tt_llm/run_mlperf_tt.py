@@ -43,6 +43,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--mesh-device", type=str, default=None)
     p.add_argument("--mesh-shape", type=str, default=None, help="Comma form, e.g. 1,2")
     p.add_argument("--physical-device-ids", type=str, default=None, help="Comma form, e.g. 0,1")
+    p.add_argument("--use-physical-device-ids", action="store_true", help="Pass physical_device_ids to ttnn.open_mesh_device instead of only setting TT_VISIBLE_DEVICES")
     p.add_argument("--tt-visible-devices", type=str, default=None, help="Comma form exported before importing ttnn, e.g. 0,1")
     p.add_argument("--max-seq-len", type=int, default=None)
     p.add_argument("--max-new-tokens", type=int, default=None)
@@ -59,6 +60,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--loadgen-warmup-samples", type=int, default=None, help="Run this many non-counted samples before LoadGen")
     p.add_argument("--debug-mesh-mappers", action="store_true", help="Log TT 2D mesh mapper construction for debugging")
     p.add_argument("--row-submesh-mapper-workaround", action="store_true", help="Use 1D mapper when a 1-row submesh only shards one tensor dimension")
+    p.add_argument("--rmsnorm-l1-workaround", action="store_true", help="Disable fp32 RMSNorm dest accumulation on Galaxy row submeshes to reduce L1 use")
     return p
 
 
@@ -122,10 +124,12 @@ def build_backend(config: Dict[str, Any]):
             fabric_config=config.get("fabric-config"),
             physical_device_ids=parse_int_list(config.get("physical-device-ids")),
             tt_visible_devices=config.get("tt-visible-devices"),
+            use_physical_device_ids=bool(config.get("use-physical-device-ids", False)),
             num_command_queues=int(config.get("num-command-queues", 1)),
             hf_offline=bool(config.get("hf-offline", True)),
             debug_mesh_mappers=bool(config.get("debug-mesh-mappers", False)),
             row_submesh_mapper_workaround=bool(config.get("row-submesh-mapper-workaround", False)),
+            rmsnorm_l1_workaround=bool(config.get("rmsnorm-l1-workaround", False)),
         )
     raise ValueError(f"Unsupported backend: {backend_name}")
 
@@ -345,4 +349,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -29,5 +29,7 @@
     "cl-lattice-path":  "/home/chongjin.zeng/tt-metal",
     "runtime-model-name":  "Llama-3.1-70B-Instruct",
     "debug-mesh-mappers":  true,
-    "row-submesh-mapper-workaround":  true
+    "row-submesh-mapper-workaround":  true,
+    "use-hf-rope":  true,
+    "rmsnorm-l1-workaround":  true
 }

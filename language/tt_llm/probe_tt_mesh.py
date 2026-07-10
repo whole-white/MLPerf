@@ -46,7 +46,9 @@ def main() -> None:
     parser.add_argument("--data-parallel", type=int, default=1)
     args = parser.parse_args()
 
-    visible_devices = args.tt_visible_devices or args.physical_device_ids
+    visible_devices = args.tt_visible_devices
+    if visible_devices is None and args.physical_device_ids and not args.use_physical_device_ids:
+        visible_devices = args.physical_device_ids
     if visible_devices:
         os.environ["TT_VISIBLE_DEVICES"] = visible_devices
 
@@ -97,6 +99,19 @@ def main() -> None:
             f"shape={list(mesh_device.shape)} raw_shape={mesh_device.shape}",
             flush=True,
         )
+        coord_ids = []
+        for row in range(mesh_device.shape[0]):
+            row_ids = []
+            for col in range(mesh_device.shape[1]):
+                coord = ttnn.MeshCoordinate(row, col)
+                try:
+                    row_ids.append(str(mesh_device.get_device_id(coord)))
+                except Exception as exc:
+                    row_ids.append(f"unavailable:{exc}")
+            coord_ids.append("[" + ",".join(row_ids) + "]")
+        coord_ids_text = ";".join(coord_ids)
+        print(f"mesh coord_device_ids={coord_ids_text}", flush=True)
+
         if create_submeshes is not None:
             submeshes = create_submeshes(mesh_device, args.data_parallel)
             print(f"created {len(submeshes)} submeshes for data_parallel={args.data_parallel}", flush=True)
