@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
@@ -28,10 +29,13 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser("Run MLPerf LoadGen with a Tenstorrent LLM backend")
     p.add_argument("--config", type=str, help="JSON config file")
     p.add_argument("--backend", choices=["mock", "tt-transformers"], default=None)
+    p.add_argument("--tt-implementation", choices=["tt-transformers", "llama3_70b_galaxy"], default=None)
     p.add_argument("--scenario", choices=["Offline"], default=None)
     p.add_argument("--mode", choices=["performance", "accuracy"], default=None)
     p.add_argument("--prompts-file", type=str, default=None)
     p.add_argument("--max-samples", type=int, default=None)
+    p.add_argument("--samples-per-query", type=int, default=None, help="Offline sample count shorthand; also sets max-samples and performance-sample-count")
+    p.add_argument("--performance-sample-count", type=int, default=None)
     p.add_argument("--output-dir", type=str, default=None)
     p.add_argument("--mlperf-conf", type=str, default=None)
     p.add_argument("--user-conf", type=str, default=None)
@@ -52,15 +56,26 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--trace-region-size", type=int, default=None)
     p.add_argument("--fabric-config", type=str, default=None, help="Example: FABRIC_1D or FABRIC_1D_RING")
     p.add_argument("--min-query-count", type=int, default=None)
+    p.add_argument("--max-query-count", type=int, default=None)
     p.add_argument("--min-duration-ms", type=int, default=None)
     p.add_argument("--target-qps", type=float, default=None)
+    p.add_argument("--performance-issue-unique", action="store_true", help="Ask LoadGen to issue each performance sample once; useful for exact Offline sample-count experiments")
+    p.add_argument("--performance-issue-same", action="store_true", help="Ask LoadGen to repeat the same performance sample")
     p.add_argument("--enable-log-trace", action="store_true")
     p.add_argument("--collect-tt-smi", action="store_true", help="Collect tt-smi in system_info.json")
     p.add_argument("--export-json-dir", type=str, default=None, help="Write timestamped run JSON to this directory")
+    p.add_argument("--omit-output-text", action="store_true", help="Skip tokenizer.decode and omit output_text from performance metrics JSONL")
     p.add_argument("--loadgen-warmup-samples", type=int, default=None, help="Run this many non-counted samples before LoadGen")
     p.add_argument("--debug-mesh-mappers", action="store_true", help="Log TT 2D mesh mapper construction for debugging")
     p.add_argument("--row-submesh-mapper-workaround", action="store_true", help="Use 1D mapper when a 1-row submesh only shards one tensor dimension")
     p.add_argument("--rmsnorm-l1-workaround", action="store_true", help="Disable fp32 RMSNorm dest accumulation on Galaxy row submeshes to reduce L1 use")
+    p.add_argument("--defer-incomplete-batches", action="store_true", help="In Offline mode, wait for a full backend batch before processing unless LoadGen flushes")
+    p.add_argument("--kv-cache-clear-policy", choices=["full", "page-table-only", "none"], default=None, help="KV cache reset policy between backend batches")
+    p.add_argument("--sampling-mode", choices=["host", "greedy", "auto"], default=None, help="Token sampling path; greedy uses torch.argmax when temperature is zero")
+    p.add_argument("--disable-batched-prefill", action="store_true", help="Force TT generator prefill to run one user at a time")
+    p.add_argument("--batched-prefill-kv-cache-workaround", action="store_true", help="Patch TG batched prefill KV-cache preparation for list user ids")
+    p.add_argument("--direct-backend-run", action="store_true", help="Run backend directly without MLPerf LoadGen; useful to isolate TT runtime issues")
+    p.add_argument("--skip-galaxy-prefill-warmup", action="store_true", help="Diagnostic only: skip Galaxy Llama internal prefill warmup")
     return p
 
 
@@ -71,6 +86,16 @@ def merged_args(args: argparse.Namespace) -> Dict[str, Any]:
             continue
         if value is not None and value is not False:
             config[key.replace("_", "-")] = value
+    samples_per_query = config.get("samples-per-query")
+    if samples_per_query is not None:
+        sample_count = int(samples_per_query)
+        config["max-samples"] = sample_count
+        config["performance-sample-count"] = sample_count
+        config["performance-sample-count-override"] = sample_count
+        config["accuracy-sample-count-override"] = sample_count
+        config["min-query-count"] = sample_count
+        config["max-query-count"] = 1
+        config["performance-issue-unique"] = True
     return config
 
 
@@ -130,6 +155,13 @@ def build_backend(config: Dict[str, Any]):
             debug_mesh_mappers=bool(config.get("debug-mesh-mappers", False)),
             row_submesh_mapper_workaround=bool(config.get("row-submesh-mapper-workaround", False)),
             rmsnorm_l1_workaround=bool(config.get("rmsnorm-l1-workaround", False)),
+            kv_cache_clear_policy=config.get("kv-cache-clear-policy", "full"),
+            sampling_mode=config.get("sampling-mode", "host"),
+            decode_output_text=not bool(config.get("omit-output-text", False)),
+            disable_batched_prefill=bool(config.get("disable-batched-prefill", False)),
+            batched_prefill_kv_cache_workaround=bool(config.get("batched-prefill-kv-cache-workaround", False)),
+            tt_implementation=config.get("tt-implementation", "tt-transformers"),
+            skip_galaxy_prefill_warmup=bool(config.get("skip-galaxy-prefill-warmup", False)),
         )
     raise ValueError(f"Unsupported backend: {backend_name}")
 
@@ -150,6 +182,18 @@ def build_settings(config: Dict[str, Any]) -> lg.TestSettings:
 
     if config.get("min-query-count") is not None:
         settings.min_query_count = int(config["min-query-count"])
+    if config.get("max-query-count") is not None:
+        settings.max_query_count = int(config["max-query-count"])
+    if config.get("performance-sample-count-override") is not None:
+        settings.performance_sample_count_override = int(config["performance-sample-count-override"])
+    elif config.get("performance-sample-count") is not None:
+        settings.performance_sample_count_override = int(config["performance-sample-count"])
+    if config.get("accuracy-sample-count-override") is not None:
+        settings.accuracy_sample_count_override = int(config["accuracy-sample-count-override"])
+    if config.get("performance-issue-unique"):
+        settings.performance_issue_unique = True
+    if config.get("performance-issue-same"):
+        settings.performance_issue_same = True
     if config.get("min-duration-ms") is not None:
         settings.min_duration_ms = int(config["min-duration-ms"])
     if config.get("target-qps") is not None:
@@ -191,9 +235,24 @@ def summarize_tt_metrics(results: Iterable, output_dir: Path) -> None:
     tpot_ms = series("tpot_ms")
     token_tps = series("tokens_per_sec")
     batch_token_tps = series("batch_tokens_per_sec")
+    batch_utilization = series("batch_utilization")
+    padding_count = series("padding_count")
+    kv_cache_clear_ms = series("kv_cache_clear_ms")
+    sampling_latency_ms = series("sampling_latency_ms")
+    sut_batch_latency_ms = series("sut_batch_latency_ms")
+    sut_batch_queue_wait_ms = series("sut_batch_queue_wait_ms")
+    sut_batch_indices = {
+        int(record["sut_batch_index"]) for record in records if record.get("sut_batch_index") is not None
+    }
 
+    first_record = records[0]
     summary = {
         "samples": len(records),
+        "data_parallel": first_record.get("data_parallel"),
+        "local_data_parallel": first_record.get("local_data_parallel"),
+        "tensor_parallel_size": first_record.get("tensor_parallel_size"),
+        "batch_size": first_record.get("batch_size"),
+        "disable_batched_prefill": first_record.get("disable_batched_prefill"),
         "input_tokens_avg": _mean(input_tokens),
         "output_tokens_avg": _mean(output_tokens),
         "e2e_latency_ms_avg": _mean(e2e_ms),
@@ -205,6 +264,13 @@ def summarize_tt_metrics(results: Iterable, output_dir: Path) -> None:
         "tpot_ms_avg": _mean(tpot_ms),
         "tokens_per_sec_avg": _mean(token_tps),
         "batch_tokens_per_sec_avg": _mean(batch_token_tps),
+        "batch_utilization_avg": _mean(batch_utilization),
+        "padding_count_avg": _mean(padding_count),
+        "kv_cache_clear_ms_avg": _mean(kv_cache_clear_ms),
+        "sampling_latency_ms_avg": _mean(sampling_latency_ms),
+        "sut_backend_batches": len(sut_batch_indices),
+        "sut_batch_latency_ms_avg": _mean(sut_batch_latency_ms),
+        "sut_batch_queue_wait_ms_avg": _mean(sut_batch_queue_wait_ms),
     }
 
     (output_dir / "tt_metrics_summary.json").write_text(
@@ -214,6 +280,14 @@ def summarize_tt_metrics(results: Iterable, output_dir: Path) -> None:
 
     LOGGER.info("TT Metrics Summary")
     LOGGER.info("  Samples: %d", summary["samples"])
+    LOGGER.info(
+        "  Parallelism: DP=%s local_DP=%s TP=%s batch=%s disable_batched_prefill=%s",
+        summary["data_parallel"],
+        summary["local_data_parallel"],
+        summary["tensor_parallel_size"],
+        summary["batch_size"],
+        summary["disable_batched_prefill"],
+    )
     LOGGER.info("  Avg input/output tokens: %.1f / %.1f", summary["input_tokens_avg"], summary["output_tokens_avg"])
     LOGGER.info("  Avg prefill latency: %.3f ms", summary["prefill_latency_ms_avg"])
     LOGGER.info("  Avg decode latency: %.3f ms", summary["decode_latency_ms_avg"])
@@ -221,6 +295,13 @@ def summarize_tt_metrics(results: Iterable, output_dir: Path) -> None:
     LOGGER.info("  Avg TPOT: %.3f ms/token", summary["tpot_ms_avg"])
     LOGGER.info("  Avg decode TPS: %.3f tokens/s", summary["tokens_per_sec_avg"])
     LOGGER.info("  Avg batch decode TPS: %.3f tokens/s", summary["batch_tokens_per_sec_avg"])
+    LOGGER.info("  Avg batch utilization: %.3f", summary["batch_utilization_avg"])
+    LOGGER.info("  Avg padding count: %.1f", summary["padding_count_avg"])
+    LOGGER.info("  Avg KV cache clear: %.3f ms", summary["kv_cache_clear_ms_avg"])
+    LOGGER.info("  Avg sampling latency: %.3f ms", summary["sampling_latency_ms_avg"])
+    LOGGER.info("  SUT backend batches: %d", summary["sut_backend_batches"])
+    LOGGER.info("  Avg SUT batch latency: %.3f ms", summary["sut_batch_latency_ms_avg"])
+    LOGGER.info("  Avg SUT batch queue wait: %.3f ms", summary["sut_batch_queue_wait_ms_avg"])
     LOGGER.info(
         "  E2E latency avg/p50/p90: %.3f / %.3f / %.3f ms",
         summary["e2e_latency_ms_avg"],
@@ -262,7 +343,9 @@ def run_backend_warmup(backend, qsl: QuerySampleLibrary, config: Dict[str, Any],
                     json.dumps(
                         {
                             "sample_index": sample.index,
-                            "output_text": result.output_text,
+                            **({
+                                "output_text": result.output_text,
+                            } if not bool(config.get("omit-output-text", False)) else {}),
                             **result.metrics,
                         },
                         ensure_ascii=True,
@@ -271,6 +354,97 @@ def run_backend_warmup(backend, qsl: QuerySampleLibrary, config: Dict[str, Any],
                 )
             metrics_file.flush()
     LOGGER.info("Finished non-counted backend warmup")
+
+
+def run_direct_backend(backend, qsl: QuerySampleLibrary, config: Dict[str, Any], output_dir: Path, metrics_path: Path) -> None:
+    batch_size = max(1, int(getattr(backend, "batch_size", 1)))
+    LOGGER.info("Starting direct backend run without LoadGen, batch_size=%d samples=%d", batch_size, len(qsl.samples))
+    all_results = []
+    with metrics_path.open("a", encoding="utf-8") as metrics_file:
+        batch_index = 0
+        for start in range(0, len(qsl.samples), batch_size):
+            batch = qsl.samples[start : start + batch_size]
+            batch_start = time.perf_counter()
+            if hasattr(backend, "generate_batch"):
+                results = backend.generate_batch(batch)
+            else:
+                results = [backend.generate(sample) for sample in batch]
+            batch_end = time.perf_counter()
+            batch_latency_ms = (batch_end - batch_start) * 1000.0
+            for sample, result in zip(batch, results):
+                result.metrics.update(
+                    {
+                        "sut_batch_index": batch_index,
+                        "sut_backend_batch_size": batch_size,
+                        "sut_query_batch_size": len(batch),
+                        "sut_batch_utilization": len(batch) / batch_size if batch_size else 0.0,
+                        "sut_pending_before_batch": len(qsl.samples) - start,
+                        "sut_pending_after_batch": max(0, len(qsl.samples) - start - len(batch)),
+                        "sut_batch_latency_ms": batch_latency_ms,
+                        "sut_batch_queue_wait_ms": 0.0,
+                        "direct_backend_run": True,
+                    }
+                )
+                record = {
+                    "query_id": sample.index,
+                    "sample_index": sample.index,
+                    **result.metrics,
+                }
+                if not bool(config.get("omit-output-text", False)):
+                    record["output_text"] = result.output_text
+                metrics_file.write(json.dumps(record, ensure_ascii=True) + "\n")
+                all_results.append(result)
+            metrics_file.flush()
+            batch_index += 1
+    summarize_tt_metrics(all_results, output_dir)
+    LOGGER.info("Finished direct backend run")
+
+def _warn_if_not_multiple(name: str, value: Any, batch_size: int) -> None:
+    if value is None or batch_size <= 1:
+        return
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return
+    if count > 0 and count % batch_size != 0:
+        LOGGER.warning(
+            "%s=%d is not a multiple of backend batch size %d; final batch will be padded",
+            name,
+            count,
+            batch_size,
+        )
+
+
+def log_batch_plan(config: Dict[str, Any], backend, qsl: QuerySampleLibrary) -> None:
+    batch_size = max(1, int(getattr(backend, "batch_size", 1)))
+    batch_size_per_dp = getattr(backend, "batch_size_per_dp", None)
+    data_parallel = getattr(backend, "data_parallel", None)
+    tensor_parallel_size = getattr(backend, "tensor_parallel_size", None)
+    LOGGER.info(
+        "Batch plan: effective_batch_size=%d batch_size_per_dp=%s data_parallel=%s tensor_parallel_size=%s qsl_samples=%d",
+        batch_size,
+        batch_size_per_dp,
+        data_parallel,
+        tensor_parallel_size,
+        len(qsl.samples),
+    )
+    _warn_if_not_multiple("qsl_samples", len(qsl.samples), batch_size)
+    _warn_if_not_multiple("max-samples", config.get("max-samples"), batch_size)
+    _warn_if_not_multiple("min-query-count", config.get("min-query-count"), batch_size)
+    _warn_if_not_multiple("performance-sample-count", config.get("performance-sample-count"), batch_size)
+    if config.get("samples-per-query") is not None:
+        LOGGER.info(
+            "Exact Offline sample experiment requested: samples_per_query=%s performance_issue_unique=%s",
+            config.get("samples-per-query"),
+            bool(config.get("performance-issue-unique", False)),
+        )
+    warmup_samples = int(config.get("loadgen-warmup-samples", 0) or 0)
+    if 0 < warmup_samples < batch_size:
+        LOGGER.warning(
+            "loadgen-warmup-samples=%d is smaller than backend batch size %d; warmup will run a padded batch",
+            warmup_samples,
+            batch_size,
+        )
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -304,12 +478,31 @@ def main() -> None:
             prompts = prompts[: int(config["max-samples"])]
         qsl = QuerySampleLibrary(prompts)
 
+    log_batch_plan(config, backend, qsl)
     run_backend_warmup(backend, qsl, config, output_dir)
+
+    if config.get("direct-backend-run"):
+        try:
+            run_direct_backend(backend, qsl, config, output_dir, metrics_path)
+            export_json_dir = config.get("export-json-dir", "data/llm")
+            if export_json_dir:
+                archive_path = export_run_json(output_dir, export_json_dir)
+                LOGGER.info("Exported run JSON to %s", archive_path)
+        finally:
+            backend.close()
+            LOGGER.info("Run complete")
+        return
 
     LOGGER.info("Constructing QSL with %d samples", len(qsl.samples))
     qsl_handle = qsl.construct()
     LOGGER.info("Constructing SUT")
-    sut = OfflineSUT(backend=backend, qsl=qsl, metrics_path=metrics_path)
+    sut = OfflineSUT(
+        backend=backend,
+        qsl=qsl,
+        metrics_path=metrics_path,
+        defer_incomplete_batches=bool(config.get("defer-incomplete-batches", False)),
+        include_output_text=not bool(config.get("omit-output-text", False)),
+    )
     sut_handle = sut.start()
     LOGGER.info("SUT constructed")
 
